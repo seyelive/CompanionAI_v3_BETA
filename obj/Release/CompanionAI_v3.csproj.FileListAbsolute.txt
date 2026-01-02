@@ -1,0 +1,3 @@
+D:\CompanionAI_v3-master\obj\Release\CompanionAI_v3.csproj.AssemblyReference.cache
+D:\CompanionAI_v3-master\obj\Release\CompanionAI_v3.GeneratedMSBuildEditorConfig.editorconfig
+D:\CompanionAI_v3-master\obj\Release\CompanionAI_v3.csproj.CoreCompileInputs.cache
