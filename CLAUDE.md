@@ -1,570 +1,354 @@
-# CompanionAI v3.0 - Warhammer 40K Rogue Trader AI Mod
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+---
+
+# CompanionAI v3 - Warhammer 40K Rogue Trader AI Mod
 
 ## 프로젝트 개요
-- **언어**: C# (.NET Framework 4.8.1)
-- **타입**: Unity Mod Manager 기반 게임 모드
+- **언어**: C# (.NET Framework 4.8.1, SDK-style csproj)
+- **타입**: Unity Mod Manager 기반 게임 모드 (Harmony 패치)
 - **목적**: 동료 AI 완전 대체 - TurnPlanner 중심 아키텍처
-
-## v3.0 핵심 설계 원칙
-1. **TurnPlanner가 두뇌**: 모든 결정은 TurnPlanner가 담당
-2. **단일 진입점**: MainAIPatch 하나만 게임과 통신
-3. **게임 AI는 실행만**: 게임은 우리 결정을 실행하는 역할
-4. **무한 루프 방지**: TurnState에서 중앙화된 추적
-
-## 폴더 구조
-```
-CompanionAI_v3/
-├── Core/           - 중앙 컨트롤러 (TurnOrchestrator, TurnState, TurnPlan)
-├── Analysis/       - 상황 분석 (SituationAnalyzer, TargetScorer, PositionEvaluator)
-├── Planning/       - 전략 기획 (TurnPlanner - 핵심!)
-├── Execution/      - 행동 실행 (ActionExecutor)
-├── Data/           - 데이터 (AbilityDatabase, AbilityInfo)
-├── GameInterface/  - 게임 연동 (CombatAPI, MainAIPatch)
-└── Settings/       - 설정 (ModSettings, UnitSettings)
-```
+- **현재 버전**: Info.json의 `Version` 필드 (코드에 버전 상수 없음)
+- **진입점**: `CompanionAI_v3.Main.Load` → Harmony 패치 → `CustomBehaviourTree` → `TurnOrchestrator`
 
 ## 빌드 명령
 
-**⚠️ 중요: Visual Studio 2018 (버전 18) 사용**
+**Visual Studio 18 (2025)** 사용:
 
 ```powershell
-# MSBuild 직접 사용
-"C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" "c:\Users\veria\Downloads\CompanionAI_v3\CompanionAI_v3.csproj" /p:Configuration=Release /t:Rebuild /v:minimal /nologo
-
-# 또는 PowerShell에서
-& 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe' 'c:\Users\veria\Downloads\CompanionAI_v3\CompanionAI_v3.csproj' /p:Configuration=Release /t:Rebuild /v:normal
+"C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" CompanionAI_v3.csproj -p:Configuration=Release -t:Rebuild -v:minimal -nologo
 ```
 
-**빌드 출력 경로**: `C:\Users\veria\AppData\LocalLow\Owlcat Games\Warhammer 40000 Rogue Trader\UnityModManager\CompanionAI_v3\`
-(csproj에서 UMM 폴더로 직접 출력 설정됨)
+**빌드 출력**: UMM 폴더로 직접 출력 (`%LOCALAPPDATA%Low\Owlcat Games\Warhammer 40000 Rogue Trader\UnityModManager\CompanionAI_v3\`)
+
+## 릴리즈 배포
+
+**zip 파일에는 dll + Info.json만 포함** (settings.json, aiconfig.json 포함 금지)
+
+```powershell
+$version = "X.X.X"
+$dllPath = "$env:LOCALAPPDATA\Low\Owlcat Games\Warhammer 40000 Rogue Trader\UnityModManager\CompanionAI_v3\CompanionAI_v3.dll"
+$zipPath = "C:\Users\veria\Downloads\CompanionAI_v3_$version.zip"
+
+Compress-Archive -Path $dllPath, "Info.json" -DestinationPath $zipPath -Force
+gh release create "v$version" $zipPath --title "v$version" --notes "..."
+```
+
+---
+
+## 핵심 설계 원칙
+
+1. **TurnPlanner가 두뇌**: 모든 결정은 TurnPlanner가 담당. 새 기능은 TurnPlanner에서 시작
+2. **단일 진입점**: CustomBehaviourTree → TurnOrchestrator → 게임은 실행만
+3. **팀 협동**: TeamBlackboard로 팀 전체 상태 공유
+4. **게임 메커니즘 신뢰**: 인위적 제한 금지 (MaxActions=9999, 게임이 AP/MP로 자연 제한)
 
 ## 아키텍처 흐름
+
 ```
-MainAIPatch (진입점)
+Main.Load() → Harmony 패치 등록, TurnEventHandler 구독
     ↓
-TurnOrchestrator.ProcessTurn()
+CustomBehaviourTree.Tick_Prefix() → 게임 BehaviourTree를 커스텀으로 교체
     ↓
-SituationAnalyzer.Analyze() → Situation 생성
+CompanionAIDecisionNode 실행
     ↓
-TurnPlanner.CreatePlan() → TurnPlan 생성
+TurnOrchestrator.ProcessTurn() [2-Phase Frame Spreading]
+    ├─ Frame N (Ready):     SituationAnalyzer.Analyze() → PendingSituation 저장, return Waiting
+    └─ Frame N+1 (WaitingForPlan): TurnPlanner.CreatePlan() → ActionExecutor.Execute()
     ↓
-ActionExecutor.Execute() → ExecutionResult 반환
-    ↓
-MainAIPatch → 게임에 결과 전달
+게임에 결과 전달 (CastAbility / MoveTo / EndTurn)
 ```
 
-## 핵심 컴포넌트
+**2-Phase Frame Spreading** (v3.9.04): Analyze와 Plan+Execute를 별도 프레임에 분산하여 프레임 스터터링 방지
 
-### TurnOrchestrator (Core/TurnOrchestrator.cs)
-- 싱글톤 패턴
-- ProcessTurn()이 메인 진입점
-- TurnState 관리 (유닛별 턴 상태)
-- 안전 장치 (최대 행동 수, 연속 실패 체크)
+## 폴더 구조
 
-### TurnPlanner (Planning/TurnPlanner.cs)
-- **실제 두뇌!** 모든 전략 결정
-- Phase 기반 우선순위:
-  1. Emergency Heal (HP < 30%)
-  2. Reload (탄약 없음)
-  3. Retreat (원거리인데 위험)
-  4. Buff (선제 버프)
-  5. Move (공격 불가 시)
-  6. Attack (핵심 행동)
-  7. Post-action (Run and Gun 등)
-  8. End Turn
-
-### SituationAnalyzer (Analysis/SituationAnalyzer.cs)
-- 현재 전투 상황 스냅샷 생성
-- 유닛 상태, 적/아군, 무기/탄약, 능력 분류
-
-### AbilityDatabase (Data/AbilityDatabase.cs)
-- GUID 기반 능력 식별 (다국어 호환)
-- AbilityTiming enum으로 사용 시점 분류
-- 미등록 능력은 휴리스틱 추론
+| 폴더 | 역할 | 핵심 파일 |
+|------|------|----------|
+| Core/ | 중앙 컨트롤러, 데이터 구조 | TurnOrchestrator, TurnState, TurnPlan, PlannedAction |
+| Analysis/ | 상황 분석, 전장 평가 | SituationAnalyzer, TargetScorer, PositionEvaluator, ClusterDetector |
+| Planning/ | 전략 기획 | TurnPlanner, TacticalOptionEvaluator |
+| Planning/Plans/ | 역할별 플랜 | BasePlan(추상), DPSPlan, TankPlan, SupportPlan, OverseerPlan |
+| Planning/Planners/ | 행동별 플래너 | AttackPlanner, BuffPlanner, HealPlanner, MovementPlanner |
+| Execution/ | 행동 실행 | ActionExecutor |
+| GameInterface/ | 게임 연동 | CombatAPI, CustomBehaviourTree, MovementAPI, CombatCache |
+| Coordination/ | 팀 협동 (현재 Core에 통합) | TeamBlackboard |
+| Data/ | 능력 DB | AbilityDatabase, AbilityInfo, SpecialAbilityHandler |
+| Settings/ | 설정 | ModSettings, AIConfig |
 
 ---
 
-# Claude 행동 방침
+## 핵심 데이터 구조
 
-## 핵심 원칙: "나무를 보지 말고 숲을 봐라"
+### PlannedAction - 단일 행동 단위
+```csharp
+ActionType: Buff, Move, Attack, Reload, Heal, Support, Debuff, Special, EndTurn
+Priority: Heal(1) < Buff(10) < Support(15) < Move(20) < Attack(50) < EndTurn(100)
 
-### v3 특화 지침
-- TurnPlanner가 중심! 다른 컴포넌트는 보조 역할
-- 새 기능 추가 시 TurnPlanner에서 시작
-- 무한 루프 방지는 TurnState에서 중앙 관리
-- 이동 로직은 게임 AI에 위임 (복잡한 pathfinding)
+// v3.8.86: ActionGroup - 연관 행동 묶음 (예: "KillSeq_enemyID")
+GroupTag: string          // null이면 독립 행동
+FailurePolicy: SkipRemainingInGroup | ContinueGroup
 
-### 적극적 문제 해결
-- 질문의 근본 원인까지 파악
-- 더 나은 솔루션 주도적 제안
-- 복잡한 리팩토링도 거리낌 없이 진행
-- 표면적 증상이 아닌 구조적 문제 해결
+// v3.7.25: 멀티타겟 (AerialRush 등)
+AllTargets: List<TargetWrapper>  // 2+ 포인트 타겟
 
-### 완전한 구현
-- 분석 → 설계 → 구현 → 테스트 한 번에
-- 여러 파일 동시 수정 OK
-- 아키텍처 개선 적극 제안
-- 관련된 모든 파일 함께 업데이트
+// v3.7.20: 패밀리어 대상은 실행 시점에 재조회 (stale reference 방지)
+IsFamiliarTarget: bool
+```
 
-### 금지 사항
-- 쉬운 해결책은 객관적으로 정말로 이게 가장 최고의 선택이라고 판단될 때만 제시
-- "나중에 하세요" 같은 미루기 금지
-- 부분적 수정 대신 완전하고 전체적인 해결
-- 임시방편/땜빵 코드 작성 금지
+### TurnPlan - 턴 전체 전략
+- Queue 기반 순차 실행 (`_actionQueue`)
+- `TurnPriority`: Critical(-10) > Emergency(0) > Retreat(10) > Reload(20) > BuffedAttack(30) > DirectAttack(40) > MoveAndAttack(50) > Support(60) > EndTurn(100)
+- 생성 시점 Situation 스냅샷 저장 (HP, 거리, HittableCount 등)
+
+### TurnState - 턴 동안 유닛별 영속 상태
+- `ComputePhase`: Ready → WaitingForPlan (2-Phase 제어)
+- 행동 플래그: HasMovedThisTurn, HasAttackedThisTurn 등
+- 안전장치: ConsecutiveFailures, StagnantPlanCount, FallbackReplanCount
+- `StrategicContext`: Dictionary - replan 간에도 보존되는 전략 컨텍스트 (v3.8.86)
 
 ---
 
-## ⚠️ 핵심 교훈: 절대 AP로 턴 시작을 감지하지 마라
+## 역할(Role) 시스템
 
-### 문제 (v3.0.76 이전)
-```csharp
-// ❌ 잘못된 방법 - AP 기반 턴 시작 감지
-if (currentAP >= state.StartingAP) {
-    // 새 턴 시작으로 판단
-}
+### RoleDetector - 능력 기반 자동 역할 감지
+- **Tank**: 도발, 방어 태세, 갭클로저, 근접 무기
+- **DPS**: 피니셔, Heroic Act, 피해 강화, 연쇄 효과
+- **Support**: 치유, 팀 버프, 디버프
+- **Overseer**: 패밀리어/펫 보유 시 최우선 (점수 ≥10이면 다른 역할 오버라이드)
+- 폴백: DPS
+- Auto 모드에서 전투 중 역할 고정 (oscillation 방지)
+
+### 플랜 상속 구조
+```
+BasePlan (추상, ~3000줄, 90+ protected helper 메서드)
+├── DPSPlan    → _dpsPlan (싱글턴, 재사용)
+├── TankPlan   → _tankPlan
+├── SupportPlan → _supportPlan
+└── OverseerPlan → _overseerPlan
 ```
 
-**왜 실패하는가:**
-- `전투 트랜스` 같은 버프가 AP를 증가시킴 (5→6)
-- AP 증가를 "새 턴 시작"으로 오인
-- TurnState가 반복 재생성 → **무한 루프**
-
-### 해결: 게임 이벤트 시스템 사용 (v3.0.76+)
-
-```csharp
-// ✅ 올바른 방법 - 게임 이벤트 구독
-public class TurnEventHandler : ITurnStartHandler, ITurnEndHandler, ITurnBasedModeHandler
-{
-    public void HandleUnitStartTurn(bool isTurnBased) {
-        // 게임이 직접 알려줌 - 100% 정확
-        TurnOrchestrator.Instance.OnTurnStart(unit);
-    }
-}
+### Phase 실행 순서 (모든 플랜 공통)
 ```
-
-### 게임 턴 시스템 핵심 API
-
-| API | 설명 | 용도 |
-|-----|------|------|
-| `ITurnStartHandler` | 유닛 턴 시작 이벤트 | **턴 상태 초기화** |
-| `ITurnEndHandler` | 유닛 턴 종료 이벤트 | 상태 정리 |
-| `ITurnBasedModeHandler` | 전투 시작/종료 이벤트 | 전투 상태 초기화 |
-| `TurnController.CombatRound` | 현재 전투 라운드 (1부터 시작) | 같은 턴인지 확인 |
-| `TurnController.GameRound` | 전역 라운드 카운터 | ❌ CombatRound와 혼동 금지 |
-| `Initiative.LastTurn` | GameRound 기반 | ❌ CombatRound와 비교 불가 |
-
-### 핵심 파일 (수정 전 반드시 읽을 것)
-- `TurnOrchestrator.cs` - IsNewTurn(), OnTurnStart()
-- `TurnEventHandler.cs` - 게임 이벤트 구독
-- `AbilityUsageTracker.cs` - ClearForUnit()
-
----
-
-## ⚠️ AP/MP 소스 규칙 (v3.0.77+)
-
-### 단일 진실 소스: `CombatAPI.GetCurrentAP()` / `GetCurrentMP()`
-
-```csharp
-// ✅ 올바른 방법 - 게임 API 직접 사용
-float ap = CombatAPI.GetCurrentAP(unit);
-float ap = situation.CurrentAP;  // SituationAnalyzer가 게임 API 호출
-
-// ❌ 사용 금지 - 레거시 필드
-float ap = turnState.RemainingAP;  // 버프 효과 미반영!
-float ap = turnState.StartingAP;   // 턴 시작 시점 스냅샷
-```
-
-### 왜?
-- **버프 효과**: `전투 트랜스`가 AP 5→6 증가
-- **TurnState.RemainingAP**: 턴 시작 시 설정, 이후 **업데이트 안 됨**
-- **situation.CurrentAP**: 매번 게임 API 호출 → **실시간 반영**
-
-### 코드 위치별 사용법
-
-| 위치 | 사용할 값 | 이유 |
-|------|----------|------|
-| TurnPlanner | `situation.CurrentAP` | 계획 수립에 실시간 AP 필요 |
-| Plan 클래스들 | `situation.CurrentAP` | 동일 |
-| TurnOrchestrator | `CombatAPI.GetCurrentAP()` | Situation 없을 때 |
-| TurnState | **사용 안 함** (레거시) | AP 추적 안 함 |
-
-### TurnState의 역할 (v3.0.77+)
-- ~~AP/MP 추적~~ → **행동 횟수, 플래그만 추적**
-- `ActionCount`, `HasMovedThisTurn`, `HasAttackedThisTurn` 등
-- AP/MP는 항상 **게임 API에서 직접 조회**
-
----
-
-## ⚠️ Hittable 계산 규칙 (v3.0.78+)
-
-### 문제 (v3.0.77 이전)
-```csharp
-// ❌ 잘못된 방법 - 단일 참조 능력으로 Hittable 계산
-var attackAbility = CombatAPI.FindAnyAttackAbility(unit, preference);
-// 이 능력이 쿨다운이면 → HittableEnemies = 0 → 공격 스킵!
-```
-
-**왜 실패하는가:**
-- `일격` 같은 주 공격이 쿨다운
-- 다른 공격(`죽음의 속삭임`, 일반 공격)은 사용 가능
-- 하지만 Hittable=0이므로 DPSPlan이 공격 루프를 스킵
-- 결과: "DPS no targets" 턴 종료
-
-### 해결: 모든 가용 공격으로 Hittable 계산 (v3.0.78+)
-
-```csharp
-// ✅ 올바른 방법 - 모든 AvailableAttacks 기준
-// 1. AnalyzeAbilities() 먼저 호출 (순서 변경)
-// 2. AnalyzeTargets()에서 모든 공격으로 Hittable 체크
-foreach (var enemy in situation.Enemies)
-{
-    foreach (var attack in situation.AvailableAttacks)
-    {
-        if (CombatAPI.CanUseAbilityOn(attack, targetWrapper, out _))
-        {
-            situation.HittableEnemies.Add(enemy);
-            break;  // 하나라도 공격 가능하면 Hittable
-        }
-    }
-}
-```
-
-### 핵심 변경 (SituationAnalyzer.cs)
-1. **분석 순서 변경**: `AnalyzeAbilities()` → `AnalyzeTargets()`
-2. **Hittable 계산**: 모든 `AvailableAttacks`로 체크
-3. **BestTarget 선택**: `UtilityScorer.SelectBestTarget()` 사용
-4. **PrimaryAttack 선택 이동**: `BestTarget` 설정 후 선택 (최적 공격 결정)
-
-### 모든 Role에 적용
-- DPS, Tank, Support, Balanced 모두 동일한 `HasHittableEnemies` 조건 사용
-- SituationAnalyzer 수정으로 모든 Role이 자동으로 혜택 받음
-
----
-
-## ⚠️ RangeFilter 폴백 규칙 (v3.0.79+)
-
-### 문제 (v3.0.78)
-```csharp
-// ❌ 문제 상황 - RangeFilter가 유효한 공격을 필터링
-// 설정: PreferMelee
-// 상황: 일격(근접) 쿨다운, 죽음의 속삭임(원거리) 사용 가능
-// 결과: FilterAbilitiesByRangePreference()가 원거리 스킬 필터링
-//       → AvailableAttacks에 공격 없음 → Hittable=0 → 턴 종료
-```
-
-**왜 문제인가:**
-- 선호 무기 타입 공격이 모두 쿨다운일 때
-- 비선호 타입 공격(원거리)이 있어도 필터링됨
-- DPS가 공격을 못하고 턴 종료
-
-### 해결: RangeFilter 폴백 (v3.0.79+)
-
-```csharp
-// ✅ 올바른 방법 - 필터링된 공격으로 못 맞추면 전체 공격으로 재시도
-// AnalyzeTargets()에서:
-if (situation.HittableEnemies.Count == 0 && allUnfilteredAttacks.Count > filteredAttacks.Count)
-{
-    Main.Log($"[Analyzer] ★ RangeFilter fallback: trying unfiltered attacks");
-
-    foreach (var enemy in situation.Enemies)
-    {
-        foreach (var attack in allUnfilteredAttacks)
-        {
-            if (CombatAPI.CanUseAbilityOn(attack, target, out _))
-            {
-                situation.HittableEnemies.Add(enemy);
-                // 필터링에서 제외된 공격도 AvailableAttacks에 추가
-                if (!situation.AvailableAttacks.Contains(attack))
-                    situation.AvailableAttacks.Add(attack);
-                break;
-            }
-        }
-    }
-}
-```
-
-### 작동 원리
-1. **기본**: RangePreference에 맞는 공격만 사용
-2. **폴백 조건**: 필터링된 공격으로 Hittable=0 AND 필터링 안 된 공격 존재
-3. **폴백 동작**: 모든 공격(버프/힐/재장전 제외)으로 재검사
-4. **결과**: 비선호 타입이라도 공격 가능하면 Hittable에 추가
-
-### 실제 예시
-```
-Blade (PreferMelee):
-- 일격: 쿨다운 (근접)
-- 죽음의 속삭임: 사용 가능 (원거리) ← 기존: 필터링됨
-- 결과 (v3.0.78): Hittable=0, 턴 종료
-- 결과 (v3.0.79): 폴백으로 죽음의 속삭임 추가, 공격 진행
+Phase 0:   Transcend Potential Ultimate (무료 사용 가능 시)
+Phase 1:   Emergency Heal (HP < 30%)
+Phase 1.5: Reload (탄약 없음)
+Phase 1.75: Familiar Support (Overseer/Tank/Support)
+Phase 2:   Heroic Act / Buffs
+Phase 3:   Taunt (Tank)
+Phase 4:   Tactical Evaluation → Move/Attack/Retreat combo
+Phase 4.3: Self-targeted AoE (Blade Dance)
+Phase 4.4: Point-target AoE
+Phase 5:   Post-action abilities (Run and Gun)
+Phase 6:   End Turn
 ```
 
 ---
 
-## ⚠️ 리소스 회복 예측 규칙 (v3.0.98+)
+## Replan 메커니즘 (TurnPlan.NeedsReplan)
 
-### 문제 (v3.0.97 이전)
-```csharp
-// ❌ 잘못된 방법 - MP 회복 능력을 계획하지만 예측 안 함
-var postAction = PlanPostAction(situation, ref remainingAP);  // 무모한 돌진 계획
-// remainingMP는 여전히 0
-// Phase 8 이동 체크: MP=0 → 이동 계획 안 함
-```
+**Section 1 - 실행 차단 (반드시 replan)**:
+- 능력 사용 불가 (쿨다운, 탄약 등)
+- 타겟 공격 불가 (LOS, 사거리, 면역)
+- 타겟 사망 / 전체 적 사망
 
-**왜 실패하는가:**
-- 무모한 돌진(PostFirstAction)이 MP를 회복해줌
-- 하지만 계획 단계에서 remainingMP에 반영 안 됨
-- Phase 8 이동 체크 시 MP=0 → 이동 불가로 판단
-- 실제 실행 시: 무모한 돌진 → MP=10 획득 → **하지만 이동 계획 없음!**
+**Section 2 - 긴급 상황 (Priority ≠ Emergency일 때 replan)**:
+- HP 20% 이상 하락
+- 원거리 캐릭터: 적이 안전 거리 내 진입
 
-### 해결: Blueprint에서 직접 회복량 읽기 (v3.0.98+)
+**Section 3 - 새 기회 (선택적 replan, Critical 턴 제외)**:
+- MP/AP 증가 (Run and Gun, Combat Trance)
+- 새 공격 가능 타겟 출현
+- 0-AP 공격 사용 가능 (Break Through → Slash 체인)
+- Hittable 타겟 2+ 증가
 
-```csharp
-// ✅ 올바른 방법 - 게임 데이터에서 직접 읽어옴
-// CombatAPI.GetAbilityMPRecovery()
-var runAction = ability.Blueprint.GetComponent<AbilityEffectRunAction>();
-foreach (var action in runAction.Actions.Actions)
-{
-    if (action is WarhammerContextActionRestoreActionPoints restoreAction)
-    {
-        // MovePoints 값 직접 읽기
-        return restoreAction.MovePoints.Value;
-    }
-}
-
-// 계획 단계에서 예측
-float expectedMP = AbilityDatabase.GetExpectedMPRecovery(postAction.Ability);
-if (expectedMP > 0)
-{
-    remainingMP += expectedMP;  // ★ 이동 계획에 반영
-}
-```
-
-### 핵심 변경 (v3.0.98)
-1. **CombatAPI.GetAbilityMPRecovery()**: Blueprint에서 직접 MP 회복량 읽기
-2. **CombatAPI.GetAbilityAPRecovery()**: Blueprint에서 직접 AP 회복량 읽기
-3. **GUID 하드코딩 제거**: 게임 데이터 기반으로 자동 감지
-4. **모든 Plan에 적용**: DPSPlan, TankPlan, SupportPlan
-
-### 왜 이 방식인가?
-- ❌ GUID 하드코딩: 새 능력마다 수동 추가 필요, 유지보수 어려움
-- ✅ Blueprint 읽기: 모든 MP/AP 회복 능력 자동 감지
-
-### 추가 수정 (v3.0.99)
-**문제**: `remainingMP`가 예측되어도 `situation.CanMove`가 여전히 False
-- `situation.CanMove`는 **계획 시작 시점**의 MP를 기반으로 설정
-- Phase 6에서 MP 회복을 예측해도 이 값은 업데이트되지 않음
-
-**해결**:
-```csharp
-// ★ v3.0.99: situation.CanMove는 계획 시작 시점 MP 기준, remainingMP는 예측된 MP 포함
-bool canMove = situation.CanMove || remainingMP > 0;
-
-if (!hasMoveInPlan && needsMovement && canMove && remainingMP > 0)
-```
-
-### 추가 수정 (v3.1.00)
-**문제**: v3.0.99에서 Phase 8 진입 조건은 수정했지만, `PlanMoveToEnemy` 내부에서 `situation.CanMove` 직접 체크
-
-```csharp
-// ❌ MovementPlanner.PlanMoveToEnemy() 내부
-if (!situation.CanMove) return null;  // 예측된 remainingMP 무시!
-```
-
-**로그 증거**:
-```
-[DPS] Phase 8 check: CanMove=True, MP=6.0  // Phase 8 진입 조건 통과
-[DPS] PlanMoveOrGapCloser: forceMove=False, PrefersRanged=True, Distance=16.3m
-[DPS] Plan complete: AP=0.0, MP=6.0  // 이동 없이 완료 → PlanMoveToEnemy가 null 반환!
-```
-
-**해결**: `bypassCanMoveCheck` 파라미터 추가
-```csharp
-// ★ v3.1.00: MP 회복 예측 후 situation.CanMove=False여도 이동 가능
-bool bypassCanMoveCheck = !situation.CanMove && remainingMP > 0;
-var moveOrGapCloser = PlanMoveOrGapCloser(situation, ref remainingAP, forceMove, bypassCanMoveCheck);
-
-// MovementPlanner.PlanMoveToEnemy() 내부
-if (!bypassCanMoveCheck && !situation.CanMove) return null;  // bypassCanMoveCheck=true면 스킵
-```
-
-### 추가 수정 (v3.1.01)
-**문제**: v3.1.00에서 `bypassCanMoveCheck`로 PlanMoveToEnemy 진입했지만, MovementAPI가 실제 게임 MP를 사용
-
-```csharp
-// ❌ MovementAPI.FindAllReachableTilesSync() 내부
-float ap = maxAP ?? unit.CombatState?.ActionPointsBlue ?? 0f;  // 게임 MP = 0!
-if (ap <= 0) return new Dictionary<...>();  // 빈 결과 반환
-```
-
-**로그 증거**:
-```
-[DPS] Phase 8: Trying move (attack planned=True, predictedMP=6.0)
-[DPS] PlanMoveOrGapCloser: forceMove=False, bypassCanMove=True  // 진입 성공
-[MovementAPI] 아르젠타: No reachable tiles  // 하지만 타일 없음!
-[DPS] PlanMoveToEnemy: No safe ranged position found
-```
-
-**원인**:
-- 무모한 돌진은 **계획만** 되었고 아직 **실행 안 됨**
-- MovementAPI.FindAllReachableTilesSync()는 **실제 게임 MP**(0)로 타일 계산
-- predictedMP(6.0)가 MovementAPI에 전달되지 않음
-
-**해결**: `predictedMP` 파라미터 체인 추가
-```csharp
-// ★ v3.1.01: MovementAPI에 predictedMP 전달
-// 1. Plan 클래스에서 remainingMP 전달
-var moveOrGapCloser = PlanMoveOrGapCloser(situation, ref remainingAP, forceMove, bypassCanMoveCheck, remainingMP);
-
-// 2. MovementPlanner에서 effectiveMP 계산
-float effectiveMP = Math.Max(situation.CurrentMP, predictedMP);
-
-// 3. MovementAPI에 전달
-MovementAPI.FindRangedAttackPositionSync(unit, enemies, weaponRange, minSafeDistance, effectiveMP);
-
-// 4. FindAllReachableTilesSync에서 사용
-var tiles = predictedMP > 0
-    ? FindAllReachableTilesSync(unit, predictedMP)  // 예측 MP 사용
-    : FindAllReachableTilesSync(unit);              // 기본 동작
-```
-
-**수정된 파일**:
-- `MovementAPI.cs`: `FindRangedAttackPositionSync`, `FindMeleeAttackPositionSync`, `FindRetreatPositionSync`에 `predictedMP` 파라미터 추가
-- `MovementPlanner.cs`: `PlanMoveOrGapCloser`, `PlanMoveToEnemy`에 `predictedMP` 파라미터 추가
-- `BasePlan.cs`: `PlanMoveOrGapCloser` 오버로드 추가
-- `DPSPlan.cs`, `TankPlan.cs`, `SupportPlan.cs`: Phase 8에서 `remainingMP` 전달
-
-### 추가 수정 (v3.1.02)
-**문제**: v3.1.01에서 Move 액션이 정상적으로 계획되지만 실행되지 않음
-
-**로그 증거**:
-```
-[TurnPlan] - [Move] -> (-14.18, 4.05, -53.33) (Safe attack position)  ← Move 정상 계획!
-...
-[Orchestrator] 아르젠타: Game AP=0 with 5 actions done - ending turn  ← 하지만 턴 종료!
-```
-
-**원인**:
-- TurnOrchestrator.ProcessTurn()이 AP=0이면 즉시 턴 종료
-- Move 액션은 **MP를 사용**하지만, AP 체크에서 걸림
-- 보류 중인 Move 액션이 있어도 실행 전에 턴 종료
-
-**해결**: AP=0이지만 보류 중인 Move + MP 있으면 계속 진행
-```csharp
-// ★ v3.1.02: Move 액션은 MP를 사용하므로, 보류 중인 Move 액션이 있고 MP가 있으면 계속 진행
-float gameAP = CombatAPI.GetCurrentAP(unit);
-float gameMP = CombatAPI.GetCurrentMP(unit);
-if (gameAP <= 0 && turnState.ActionCount > 0)
-{
-    bool hasPendingMoveWithMP = false;
-    if (turnState.Plan != null && gameMP > 0)
-    {
-        var pendingAction = turnState.Plan.PeekNextAction();
-        if (pendingAction != null && pendingAction.Type == ActionType.Move)
-        {
-            hasPendingMoveWithMP = true;
-            Main.Log($"[Orchestrator] {unitName}: AP=0 but pending Move with MP={gameMP:F1} - continuing");
-        }
-    }
-
-    if (!hasPendingMoveWithMP)
-    {
-        return ExecutionResult.EndTurn("No AP remaining");
-    }
-}
-```
-
-**수정된 파일**:
-- `TurnOrchestrator.cs`: AP=0 안전장치에 Move 액션 예외 추가
+**안전장치**:
+- `StagnantPlanCount` (v3.9.14): AP 소모 없이 3회 반복 시 강제 EndTurn
+- `FallbackReplanCount`: 실패 후 replan 횟수 제한
+- `EmptyPlanEndCount` (v3.9.06): 큐가 예상 외로 비면 안전 EndTurn
 
 ---
 
-## ⚠️ 능력 Available 체크 규칙 (v3.0.94+)
+## 게임 API 핵심 패턴
 
-### 문제 (v3.0.93 이전)
+### 필수 사용 패턴
 ```csharp
-// ❌ 잘못된 방법 - IsAvailable만 체크
-public static List<AbilityData> GetAvailableAbilities(BaseUnitEntity unit)
-{
-    ...
-    if (data.IsAvailable)  // 이것만으로는 쿨다운 필터링 안 됨!
-    {
-        abilities.Add(data);
-    }
-    ...
-}
+// AP/MP: 항상 게임 API에서 직접 조회
+float ap = CombatAPI.GetCurrentAP(unit);  // ✅
+float ap = situation.CurrentAP;            // ✅
+float ap = turnState.RemainingAP;          // ❌ [Obsolete] 레거시
+
+// 능력 사용 가능 여부: IsAvailable + IsRestricted 모두 체크
+var reasons = ability.GetUnavailabilityReasons();  // 쿨다운/탄약
+bool restricted = ability.IsRestricted;            // WarhammerAbilityRestriction 등
+// ⚠️ GetUnavailabilityReasons()만으로는 IsRestricted를 잡지 못함 (Lesson #12)
+
+// 턴 감지: 절대 AP 기반 금지
+ITurnStartHandler, ITurnEndHandler  // ✅ 게임 이벤트 구독
 ```
 
-**왜 실패하는가:**
-- `data.IsAvailable`은 기본적인 체크만 수행
-- **쿨다운, 탄약 부족, 충전 없음 등을 필터링하지 않음**
-- 결과: 쿨다운인 능력도 `AvailableAttacks`에 포함
-- TurnPlanner가 쿨다운 능력으로 계획 수립 → 실행 시 실패
-
-**실제 로그:**
-```
-[Analyzer] Cassia abilities: Attacks=3  // 쿨다운 능력 포함됨
-[TurnPlan] Replan needed: Ability 단발 사격 no longer available (IsOnCooldown)
-[TurnPlanner] Replanning due to situation change
-[Analyzer] Cassia abilities: Attacks=3  // 여전히 쿨다운 능력 포함!
-[Attack] 단발 사격 -> 돌격대  // 또 쿨다운 능력 선택
-[Executor] Ability unavailable: 단발 사격 - IsOnCooldown
-```
-
-### 해결: GetUnavailabilityReasons() 체크 (v3.0.94+)
-
+### 거리/범위 단위: 타일 기준 통일 (Lesson #10)
 ```csharp
-// ✅ 올바른 방법 - GetUnavailabilityReasons() 사용
-public static List<AbilityData> GetAvailableAbilities(BaseUnitEntity unit)
-{
-    ...
-    if (!data.IsAvailable) continue;
-
-    // ★ 핵심: GetUnavailabilityReasons()로 실제 사용 가능 여부 체크
-    var unavailabilityReasons = data.GetUnavailabilityReasons();
-    if (unavailabilityReasons.Count > 0)
-    {
-        // 쿨다운, 탄약 부족, 충전 없음 등 → 스킵
-        continue;
-    }
-
-    abilities.Add(data);
-    ...
-}
+// 1 타일 = 1.35 미터 (GridCellSize)
+CombatAPI.GetDistanceInTiles(a, b)        // ✅ 타일
+CombatAPI.GetAbilityRangeInTiles(ability) // ✅ 타일 (= ability.RangeCells)
+CombatAPI.GetAoERadius(ability)           // ✅ 타일
+Vector3.Distance(a, b)                    // ⚠️ 미터 → MetersToTiles() 변환 필요
 ```
 
-### 핵심 차이점
+### AOE 패턴 검증 (Lesson #11)
+```csharp
+// 패턴 타입별 높이 제한이 다름 - "AOE니까 Circle" 추측 금지
+PatternType.Circle → 1.6m | PatternType.Ray/Cone/Sector → 0.3m (Directional)
+// 반드시 CombatAPI.GetPatternType(ability)로 확인
+```
 
-| 체크 방식 | 쿨다운 | 탄약 | 충전 | 기타 제한 |
-|----------|--------|------|------|----------|
-| `data.IsAvailable` | ❌ | ❌ | ❌ | 일부만 |
-| `GetUnavailabilityReasons()` | ✅ | ✅ | ✅ | 전부 |
+### Harmony 패치 포인트
+- `PartUnitBrain.Tick`: 커스텀 BehaviourTree 주입 (Reflection 캐싱으로 최적화)
+- `TurnController.IsAiTurn/IsPlayerTurn`: AI 턴 판정
+- `PartUnitBrain.IsAIEnabled`: AI 활성화 상태
 
-### 효과
-- SituationAnalyzer.AnalyzeAbilities() → 쿨다운 능력이 애초에 제외됨
-- TurnPlanner → 실제 사용 가능한 능력만으로 계획 수립
-- 더 이상 NeedsReplan→Replan→동일 쿨다운 능력 포함 문제 없음
+---
+
+## 성능 최적화 패턴
+
+### CombatCache
+- 거리 캐시: 94% 히트율 (유닛 쌍별)
+- 타겟팅 캐시: 46-82% 히트율 (능력-타겟 쌍별)
+- `ClearAll()`: 턴 시작 시
+- `InvalidateCaster()`: 이동 후 / `InvalidateTarget()`: 밀치기 후
+
+### Zero-Allocation 설계
+- BasePlan: 정적 `_tempAbilities`, `_tempUnits`, `_tempActions` 리스트 재사용
+- LINQ `.ToList()` 할당 방지
+
+### CustomBehaviourTree Reflection 캐싱 (v3.8.48)
+- `_lastKnownTree` 딕셔너리로 확인된 커스텀 트리 캐시
+- ~300 reflection/sec → ~0
+
+---
+
+## ⚠️ 세션 시작 필수 확인
+
+**매 세션 시작 시 반드시 [WORK_TRACKER.md](WORK_TRACKER.md)를 읽을 것.**
+- 미완성 항목을 사용자에게 먼저 보고
+- "완료"라고 말하기 전에 체크리스트 전항목 통과 확인
+- 기능 구현 시 "완료 판정 기준" 5개 항목 점검
+
+## 금지 사항
+
+- 임시방편/땜빵 코드
+- 인위적인 숫자 제한 (MaxActions 등) - 게임 메커니즘 신뢰
+- "나중에 하세요" 미루기
+- 스킬 처리시 String 텍스트 기반 매칭 절대 금지 - GUID 기반 우선
+- 추측과 추정이 아닌 정확한 계산
+- 다 끝나지 않았는데 다 된 것처럼 잘난척 금지
+- 거짓말 금지
+- 부분 수정 대신 완전하고 전체적인 해결
+- **부분 구현 후 "완료" 선언 금지** — 전 Role, 전 경로, Replan 포함 검증 필수
+
+## 행동 원칙
+
+- **"나무를 보지 말고 숲을 봐라"**: 표면적 증상이 아닌 구조적 문제 해결
+- **완전한 구현**: 분석 → 설계 → 구현 한 번에. 여러 파일 동시 수정 OK
+- **추측보다 조사 우선**: 게임 디컴파일 소스 적극 활용
+- **사이드이펙트 철저히 검토**: 전체 코드베이스 맥락에서 문제 파악
+- **중복 코드 발견 시 즉시 리팩토링**, 미사용 코드 정리
+
+---
+
+## AI 플래닝 코드 함정 (v3.118 리뷰 교훈 — 반드시 준수)
+
+> 근거: [docs/reviews/2026-07-10-v3.118-code-review.md](docs/reviews/2026-07-10-v3.118-code-review.md) + LESSONS_LEARNED Lesson 20.
+> 아래 규칙 위반이 v3.118.0-6 리뷰 확정 결함 15건 중 12건의 원인.
+
+- **정책 필터(무기 선호/자해 게이트/AoE 안전)는 CombatAPI 조회 함수 내부에 넣어라.**
+  SituationAnalyzer 수집 지점에만 걸면 플래너의 raw 재조회(`GetAvailableAbilities`, `RawFacts`, `GetZeroAPAttacks`)가 전부 우회한다. 플래너에 raw 재조회 신설 금지, 기존 재조회 경로를 만지면 필터 통과 여부부터 확인.
+- **턴 내 "이미 했음" 상태는 TurnState/StrategicContext에 기록하라.**
+  플랜-로컬 변수와 생성자 인자는 replan이 언제든 버린다 (예: `hasUsedWarpRelayThisTurn`).
+- **TurnPlan 생성 시 스냅샷 인자(AP/MP/hittable/zeroAP) 생략·0 하드코딩 금지** —
+  같은 틱 NeedsReplan Section 3이 허위 발화해 replan 루프를 만든다.
+- **실행/replan 검증 게이트 신설 시**: ActionType+타겟 모양(Entity null? 포인트?)으로 의도를 추측하지 말고 PlannedAction/DB의 명시 플래그를 검사하라. 그리고 전 PlannedAction factory(AllTargets, PositionalAttack 포함)에 대해 **과잉차단/누락 양방향**을 점검하라 — Overwatch 사멸(과잉)과 AerialRush 무검증(누락)이 같은 게이트에서 동시 발생했다.
+- **능력 등록 시 CompanionAI_AllAbilities.txt에서 형제 변형(New/Mob/Legacy) 전수 확인.**
+- **함수의 폴백 의미를 바꾸면 호출부 전수 grep** — 특히 정책 enum을 하드코딩으로 넘기는 호출부가 조용히 회귀한다 (`FindAnyAttackAbility(PreferRanged)` 하드코딩 4곳 사례).
+
+---
+
+## 코드 위생 룰 (반드시 준수)
+
+> 근거: [CompanionAI_v3_분석_및_개선안.md](CompanionAI_v3_분석_및_개선안.md) (2026-04-28).
+> 메트릭 측정: `bash scripts/code-metrics.sh` (Phase 6 산출물).
+> 본 섹션의 정량 수치(205, 3,501, 4,054, 1,721 등)는 v3.114.0 (2026-04-28) 기준 스냅샷.
+
+### 예외 처리
+
+- **절대 금지**: `catch (Exception ex) { Main.LogDebug($"... {ex.Message}"); }`
+  현재 205곳에 있음. 이 패턴은 **기본 로그 레벨에서 사라지고 스택 트레이스도 손실**되어 사실상 무음 실패.
+- **표준 패턴**: `catch (Exception ex) { Main.LogError(ex, $"context"); }` (Phase 1.0 도입 완료, Main.cs)
+- **표준 (Phase 2 도입 완료, commit 7193d64)**: `catch (Exception ex) { Log.<Category>.Error(ex, $"context"); }`
+- 의도적으로 무시해야 하는 예외(매 프레임 hot path, 게임의 transient null 등)는 **왜 무시하는지 주석 필수**.
+
+### 파일 크기
+
+- **신규 `.cs` 파일이 800 LOC 넘으면 작업 중단하고 분해 제안**.
+- 기존 파일에 새 기능 append 전에 **새 파일로 분리 가능한지 먼저 검토**.
+- 신규 godfile을 만들고 `partial class`로 가리는 것 금지. 기존 godfile을 Lesson 18 방법론으로 분할하는 것은 OK (이 경우 partial이 *결과물*이지 *시작점*이 아님).
+- 1500 LOC 초과 신규 파일 작성 금지 (예외: 자동 생성 / 다국어 테이블).
+
+### 버전 주석
+
+- **절대 금지**: 새로운 `★ vX.Y: ...` 형태의 인라인 마커 추가.
+  현재 3,501개 누적. git이 해야 할 변경 이력 추적을 코드 주석이 떠맡고 있음.
+- 변경 이력은 **git commit 메시지 + LESSONS_LEARNED.md + 별도 CHANGELOG.md**에 둘 것.
+- 기존 `★` 마커는 해당 파일 편집 시 함께 제거 (Phase 4 자연 소멸).
+- "왜 이 코드가 이렇게 되어 있나"는 git blame 으로 추적 가능 — 코드는 *왜*에 대한 의미만 주석에 둔다.
+
+### 로깅
+
+- **현재**: `Main.Log / LogDebug / LogWarning / LogError` 평면 4함수 (1,721회 사용 중).
+- **Phase 2 목표**: `Log.<Category>.<Level>(...)` 카테고리 로깅. 카테고리 후보:
+  - `Engine` (Core, GameInterface, Execution)
+  - `Planning` (Planning/, Planning/Planners/, Planning/Plans/)
+  - `Analysis` (Analysis/)
+  - `Diagnostics` (Diagnostics/)
+  - `UI` (UI/)
+  - `Persistence` (Settings/, Data/)
+  - `MachineSpirit` (MachineSpirit/, Dialogue/)
+- **표준 (Phase 2 완료)**: 모든 로그는 `Log.<Category>.<Level>(...)` 사용. `Main.Log*` 정의는 제거됨 (commit 7193d64 의 callsite 변환 + 본 commit 의 정의 제거).
+- 카테고리 선택: 폴더 기준 — `Engine` (Core/Execution/GameInterface), `Planning` (Planning/), `Analysis` (Analysis/), `MachineSpirit` (MachineSpirit/), `Persistence` (Settings/, Data/), `Diagnostics` (Diagnostics/), `UI` (UI/).
+
+### 중첩 깊이
+
+- **`if` 들여쓰기가 4단계(공백 16칸) 넘으면 early return / guard clause로 평탄화**.
+- 현재 4,054건 중첩이 누적. 신규 코드부터 차단.
+
+### 작업 단위
+
+- **한 PR/커밋에서 여러 파일에 걸쳐 동일 패턴(예: try/catch 추가)을 반복하지 말 것** — 추상화 누락 신호.
+- 같은 try/catch 블록을 두 곳 이상에 복사하면 **헬퍼로 추출 후 추가**.
+- "이 모듈 리팩토링하면서 새 기능 추가" 형태 금지 — **작업 분리** (PR 1: 리팩토링, PR 2: 신기능).
+
+### 코드 리뷰
+
+- "라운드 N" 형태의 같은 모델 + 같은 프롬프트 반복 리뷰는 **같은 사각지대**를 가짐.
+- 리뷰 시 **구체적 적대적 질문**을 사용:
+  - "이 파일에서 silent failure를 모두 찾아라"
+  - "1000 LOC 넘는 파일에서 분리 가능한 책임 영역을 찾아라"
+  - "이 catch 블록이 진짜로 모든 Exception을 잡아야 하는 이유를 설명하라"
+- **메트릭 기반 자동 검증(`scripts/code-metrics.sh`)을 LLM 리뷰보다 신뢰**.
+
+### 메트릭 회귀 가드
+
+- 작업 완료 전 `bash scripts/code-metrics.sh` 실행하여 **베이스라인 대비 악화가 없는지 확인**.
+- 베이스라인은 `docs/metrics/baseline.md` (인덱스 → 활성 dated 파일 가리킴; 현재 `baseline-2026-04-28.md`, v3.114.0 시점 동결).
+- 의도적 악화(예: 신규 모듈 추가로 LOC 증가)는 commit 메시지에 명시.
 
 ---
 
 ## 참조 리소스
-- **게임 디컴파일 소스**: `D:\RogueTraderDecompiled-master`
 
-## 게임 API 핵심 사항
-
-### DecisionContext 속성
-- `Unit`: 현재 유닛
-- `Ability`: 선택된 능력
-- `AbilityTarget`: 타겟 (TargetWrapper)
-- `IsMoveCommand`: 이동 명령 플래그
-- `FoundBetterPlace`: 이동 위치 정보
-
-### Status 반환값
-- `Success`: 능력 시전 → TaskNodeCastAbility 실행
-- `Failure`: 턴 종료
-- `Running`: 계속 진행
-
-### Harmony 패치 포인트
-- `TaskNodeSelectAbilityTarget.TickInternal`: 능력/타겟 선택
-- `TurnController.IsAiTurn`: AI 턴 판정
-- `TurnController.IsPlayerTurn`: 플레이어 턴 판정
-- `PartUnitBrain.IsAIEnabled`: AI 활성화 상태
+- **게임 디컴파일**: `C:\Users\veria\Downloads\roguetrader_decompile\Code\Kingmaker` (게임 1.6.0, 2026-06-30 재디컴파일 — 옛 `\project\Code\` 경로는 폐기)
+- **게임 로그**: `C:\Users\veria\AppData\LocalLow\Owlcat Games\Warhammer 40000 Rogue Trader\GameLogFull.txt`
+- **과거 교훈**: [LESSONS_LEARNED.md](LESSONS_LEARNED.md) - AP 턴 감지, Hittable 계산, 능력 Available 체크, 거리 단위, AOE 패턴 등

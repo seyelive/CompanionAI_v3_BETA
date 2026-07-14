@@ -7,6 +7,9 @@
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- Release 빌드 시 PDB 비생성 (스택 트레이스에 소스 경로 노출 방지) -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
     <!-- UMM 폴더로 직접 빌드 -->
     <OutputPath>$(LOCALAPPDATA)Low\Owlcat Games\Warhammer 40000 Rogue Trader\UnityModManager\CompanionAI_v3\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -37,8 +40,20 @@
       <HintPath>$(ManagedPath)\UnityEngine.IMGUIModule.dll</HintPath>
       <Private>False</Private>
     </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestModule">
+      <HintPath>$(ManagedPath)\UnityEngine.UnityWebRequestModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
     <Reference Include="UnityEngine.TextRenderingModule">
       <HintPath>$(ManagedPath)\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule">
+      <HintPath>$(ManagedPath)\UnityEngine.ScreenCaptureModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(ManagedPath)\UnityEngine.ImageConversionModule.dll</HintPath>
       <Private>False</Private>
     </Reference>
 
@@ -57,6 +72,20 @@
     </Reference>
     <Reference Include="Kingmaker.PubSubSystem.Core.Interfaces">
       <HintPath>$(ManagedPath)\Kingmaker.PubSubSystem.Core.Interfaces.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Kingmaker.Enums">
+      <HintPath>$(ManagedPath)\Kingmaker.Enums.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <!-- ★ v3.21.6: MechanicsFeatureType.ForceAIControl (함선 AI 위임) -->
+    <Reference Include="Kingmaker.UnitLogic.Enums">
+      <HintPath>$(ManagedPath)\Kingmaker.UnitLogic.Enums.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <!-- ★ v3.9.20: StatType 접근용 (버프 공격/방어 자동 분류) -->
+    <Reference Include="Kingmaker.EntitySystem.Stats.Base">
+      <HintPath>$(ManagedPath)\Kingmaker.EntitySystem.Stats.Base.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="StateHasher">
